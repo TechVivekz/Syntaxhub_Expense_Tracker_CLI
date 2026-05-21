@@ -1,0 +1,251 @@
+"""
+database.py - SQLite database operations for Finance Tracker
+"""
+
+import sqlite3
+import csv
+from datetime import datetime
+from pathlib import Path
+
+DB_PATH = "finance.db"
+
+
+def get_connection():
+    """Return a connection to the SQLite database."""
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def initialize_db():
+    """Create tables if they don't exist."""
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.executescript("""
+        CREATE TABLE IF NOT EXISTS transactions (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            date        TEXT    NOT NULL,
+            type        TEXT    NOT NULL CHECK(type IN ('Income','Expense')),
+            category    TEXT    NOT NULL,
+            amount      REAL    NOT NULL CHECK(amount > 0),
+            description TEXT    DEFAULT ''
+        );
+
+        CREATE TABLE IF NOT EXISTS budgets (
+            id       INTEGER PRIMARY KEY AUTOINCREMENT,
+            category TEXT    NOT NULL UNIQUE,
+            limit_   REAL    NOT NULL CHECK(limit_ > 0)
+        );
+
+        CREATE TABLE IF NOT EXISTS recurring (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            type        TEXT NOT NULL,
+            category    TEXT NOT NULL,
+            amount      REAL NOT NULL,
+            description TEXT DEFAULT '',
+            day_of_month INTEGER NOT NULL DEFAULT 1
+        );
+    """)
+    conn.commit()
+    conn.close()
+
+
+# ── CRUD ──────────────────────────────────────────────────────────────────────
+
+def add_transaction(date: str, type_: str, category: str,
+                    amount: float, description: str = "") -> int:
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute(
+        "INSERT INTO transactions (date, type, category, amount, description) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (date, type_, category, amount, description)
+    )
+    conn.commit()
+    row_id = cursor.lastrowid
+    conn.close()
+    return row_id
+
+
+def get_all_transactions():
+    conn = get_connection()
+    rows = conn.execute(
+        "SELECT * FROM transactions ORDER BY date DESC"
+    ).fetchall()
+    conn.close()
+    return rows
+
+
+def search_transactions(date: str = None, category: str = None):
+    query = "SELECT * FROM transactions WHERE 1=1"
+    params = []
+    if date:
+        query += " AND date LIKE ?"
+        params.append(f"%{date}%")
+    if category:
+        query += " AND LOWER(category) LIKE ?"
+        params.append(f"%{category.lower()}%")
+    query += " ORDER BY date DESC"
+    conn = get_connection()
+    rows = conn.execute(query, params).fetchall()
+    conn.close()
+    return rows
+
+
+def delete_transaction(tx_id: int) -> bool:
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM transactions WHERE id = ?", (tx_id,))
+    conn.commit()
+    affected = cursor.rowcount
+    conn.close()
+    return affected > 0
+
+
+# ── Monthly / Category summaries ──────────────────────────────────────────────
+
+def monthly_summary():
+    """Return rows: (year_month, total_income, total_expense)."""
+    conn = get_connection()
+    rows = conn.execute("""
+        SELECT
+            strftime('%Y-%m', date)          AS ym,
+            SUM(CASE WHEN type='Income'  THEN amount ELSE 0 END) AS income,
+            SUM(CASE WHEN type='Expense' THEN amount ELSE 0 END) AS expense
+        FROM transactions
+        GROUP BY ym
+        ORDER BY ym DESC
+    """).fetchall()
+    conn.close()
+    return rows
+
+
+def category_expense_report():
+    conn = get_connection()
+    rows = conn.execute("""
+        SELECT category,
+               SUM(amount) AS total
+        FROM transactions
+        WHERE type = 'Expense'
+        GROUP BY category
+        ORDER BY total DESC
+    """).fetchall()
+    conn.close()
+    return rows
+
+
+# ── Budget ────────────────────────────────────────────────────────────────────
+
+def set_budget(category: str, limit_: float):
+    conn = get_connection()
+    conn.execute(
+        "INSERT INTO budgets (category, limit_) VALUES (?, ?) "
+        "ON CONFLICT(category) DO UPDATE SET limit_=excluded.limit_",
+        (category, limit_)
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_budgets():
+    conn = get_connection()
+    rows = conn.execute("SELECT * FROM budgets").fetchall()
+    conn.close()
+    return rows
+
+
+def check_budget_warnings():
+    """Return list of (category, spent, limit) where spent >= 80 % of limit."""
+    conn = get_connection()
+    current_month = datetime.now().strftime("%Y-%m")
+    rows = conn.execute("""
+        SELECT b.category, b.limit_,
+               COALESCE(SUM(t.amount), 0) AS spent
+        FROM budgets b
+        LEFT JOIN transactions t
+            ON LOWER(t.category) = LOWER(b.category)
+           AND t.type = 'Expense'
+           AND strftime('%Y-%m', t.date) = ?
+        GROUP BY b.category
+    """, (current_month,)).fetchall()
+    conn.close()
+    warnings = []
+    for r in rows:
+        if r["spent"] >= 0.8 * r["limit_"]:
+            warnings.append((r["category"], r["spent"], r["limit_"]))
+    return warnings
+
+
+# ── Recurring ─────────────────────────────────────────────────────────────────
+
+def add_recurring(type_: str, category: str, amount: float,
+                  description: str, day_of_month: int):
+    conn = get_connection()
+    conn.execute(
+        "INSERT INTO recurring (type, category, amount, description, day_of_month) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (type_, category, amount, description, day_of_month)
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_recurring():
+    conn = get_connection()
+    rows = conn.execute("SELECT * FROM recurring").fetchall()
+    conn.close()
+    return rows
+
+
+def apply_recurring_for_today():
+    """Insert any recurring entries due today (if not already added this month)."""
+    today = datetime.now()
+    today_str = today.strftime("%Y-%m-%d")
+    month_str = today.strftime("%Y-%m")
+    recurring = get_recurring()
+    added = 0
+    for r in recurring:
+        if today.day == r["day_of_month"]:
+            conn = get_connection()
+            exists = conn.execute(
+                "SELECT 1 FROM transactions "
+                "WHERE type=? AND category=? AND amount=? "
+                "AND strftime('%Y-%m', date)=?",
+                (r["type"], r["category"], r["amount"], month_str)
+            ).fetchone()
+            conn.close()
+            if not exists:
+                add_transaction(today_str, r["type"], r["category"],
+                                r["amount"], r["description"])
+                added += 1
+    return added
+
+
+# ── Backup / Restore ──────────────────────────────────────────────────────────
+
+def backup_db(backup_path: str = "backup_finance.db"):
+    import shutil
+    shutil.copy2(DB_PATH, backup_path)
+    return backup_path
+
+
+def restore_db(backup_path: str = "backup_finance.db"):
+    import shutil
+    Path(DB_PATH).unlink(missing_ok=True)
+    shutil.copy2(backup_path, DB_PATH)
+
+
+# ── CSV seed ──────────────────────────────────────────────────────────────────
+
+def seed_from_csv(csv_path: str):
+    """Import transactions from a CSV file."""
+    imported = 0
+    with open(csv_path, newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            add_transaction(
+                row["date"], row["type"], row["category"],
+                float(row["amount"]), row.get("description", "")
+            )
+            imported += 1
+    return imported

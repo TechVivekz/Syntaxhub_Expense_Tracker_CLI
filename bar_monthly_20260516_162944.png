@@ -1,0 +1,133 @@
+"""
+charts.py - Generate pie and bar charts using matplotlib.
+"""
+
+from pathlib import Path
+from datetime import datetime
+
+try:
+    import matplotlib
+    matplotlib.use("Agg")           # non-interactive backend
+    import matplotlib.pyplot as plt
+    import matplotlib.patches as mpatches
+    MATPLOTLIB_OK = True
+except ImportError:
+    MATPLOTLIB_OK = False
+
+import database as db
+
+CHART_DIR = Path("exports")
+PALETTE = [
+    "#FF6B6B", "#4ECDC4", "#45B7D1", "#FFA07A", "#98D8C8",
+    "#F7DC6F", "#BB8FCE", "#82E0AA", "#F1948A", "#85C1E9"
+]
+
+
+def _ensure_dir():
+    CHART_DIR.mkdir(exist_ok=True)
+
+
+def _timestamp() -> str:
+    return datetime.now().strftime("%Y%m%d_%H%M%S")
+
+
+def pie_expense_categories() -> str:
+    """Pie chart of expense breakdown by category."""
+    if not MATPLOTLIB_OK:
+        raise ImportError("matplotlib not installed.")
+    _ensure_dir()
+    rows = db.category_expense_report()
+    if not rows:
+        raise ValueError("No expense data to plot.")
+
+    labels = [r["category"] for r in rows]
+    sizes  = [r["total"]    for r in rows]
+    colors = PALETTE[:len(labels)]
+
+    fig, ax = plt.subplots(figsize=(8, 6), facecolor="#1a1a2e")
+    ax.set_facecolor("#1a1a2e")
+
+    wedges, texts, autotexts = ax.pie(
+        sizes, labels=None, colors=colors,
+        autopct="%1.1f%%", startangle=140,
+        pctdistance=0.75,
+        wedgeprops=dict(edgecolor="#1a1a2e", linewidth=2)
+    )
+    for at in autotexts:
+        at.set_color("white")
+        at.set_fontsize(9)
+
+    legend = ax.legend(
+        wedges, [f"{l}  ₹{s:,.0f}" for l, s in zip(labels, sizes)],
+        loc="lower center", bbox_to_anchor=(0.5, -0.15),
+        ncol=3, frameon=False, fontsize=9,
+        labelcolor="white"
+    )
+
+    ax.set_title("Expense Breakdown by Category",
+                 color="white", fontsize=14, fontweight="bold", pad=20)
+
+    plt.tight_layout()
+    fname = CHART_DIR / f"pie_expenses_{_timestamp()}.png"
+    plt.savefig(fname, dpi=150, bbox_inches="tight", facecolor="#1a1a2e")
+    plt.close()
+    return str(fname)
+
+
+def bar_monthly_spending() -> str:
+    """Bar chart comparing monthly income vs expenses."""
+    if not MATPLOTLIB_OK:
+        raise ImportError("matplotlib not installed.")
+    _ensure_dir()
+    rows = db.monthly_summary()
+    if not rows:
+        raise ValueError("No data to plot.")
+
+    # Show last 12 months
+    rows = list(reversed(rows))[-12:]
+    months  = [r["ym"]      for r in rows]
+    incomes = [r["income"]  for r in rows]
+    expenses= [r["expense"] for r in rows]
+    savings = [i - e for i, e in zip(incomes, expenses)]
+
+    x = range(len(months))
+    w = 0.3
+
+    fig, ax = plt.subplots(figsize=(12, 6), facecolor="#1a1a2e")
+    ax.set_facecolor("#1a1a2e")
+
+    bars_i = ax.bar([i - w for i in x], incomes,  width=w, label="Income",
+                    color="#4ECDC4", edgecolor="#1a1a2e")
+    bars_e = ax.bar([i     for i in x], expenses, width=w, label="Expense",
+                    color="#FF6B6B", edgecolor="#1a1a2e")
+    bars_s = ax.bar([i + w for i in x], savings,  width=w, label="Savings",
+                    color="#F7DC6F", edgecolor="#1a1a2e")
+
+    # Value labels on bars
+    for bars in [bars_i, bars_e, bars_s]:
+        for bar in bars:
+            h = bar.get_height()
+            if h > 0:
+                ax.text(bar.get_x() + bar.get_width() / 2, h + 50,
+                        f"₹{h/1000:.1f}k", ha="center", va="bottom",
+                        color="white", fontsize=7)
+
+    ax.set_xticks(list(x))
+    ax.set_xticklabels(months, rotation=45, ha="right", color="white")
+    ax.tick_params(colors="white")
+    ax.spines["bottom"].set_color("#444")
+    ax.spines["left"].set_color("#444")
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.yaxis.label.set_color("white")
+    ax.set_ylabel("Amount (₹)", color="white")
+    ax.set_title("Monthly Income vs Expenses vs Savings",
+                 color="white", fontsize=14, fontweight="bold", pad=15)
+    ax.legend(facecolor="#2a2a4e", labelcolor="white", edgecolor="#444")
+    ax.grid(axis="y", color="#333", linestyle="--", alpha=0.5)
+
+    plt.tight_layout()
+    fname = CHART_DIR / f"bar_monthly_{_timestamp()}.png"
+    plt.savefig(fname, dpi=150, bbox_inches="tight", facecolor="#1a1a2e")
+    plt.close()
+    return str(fname)

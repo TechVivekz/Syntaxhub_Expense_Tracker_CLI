@@ -1,0 +1,387 @@
+"""
+main.py - Menu-driven CLI for Personal Finance Tracker
+"""
+
+import os
+import sys
+from datetime import datetime
+
+import database as db
+import reports
+import charts
+from utils import (
+    print_banner, print_section, print_table,
+    prompt_date, prompt_amount, prompt_category, prompt_type,
+    success, error, warn, info, bold, dim, highlight,
+    setup_pin, verify_pin, pin_is_set,
+    CYAN, RESET, BOLD, GREEN, RED, YELLOW
+)
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# MENU DEFINITIONS
+# ──────────────────────────────────────────────────────────────────────────────
+
+MAIN_MENU = [
+    ("1", "➕  Add Income"),
+    ("2", "➖  Add Expense"),
+    ("3", "📋  View All Transactions"),
+    ("4", "🔍  Search Transactions"),
+    ("5", "📅  Monthly Summary"),
+    ("6", "📊  Category-wise Expense Report"),
+    ("7", "💾  Export Reports"),
+    ("8", "📈  Generate Charts"),
+    ("9", "⚙️   Settings & Tools"),
+    ("0", "🚪  Exit"),
+]
+
+EXPORT_MENU = [
+    ("1", "Export Transactions → CSV"),
+    ("2", "Export Transactions → Excel (.xlsx)"),
+    ("3", "Export Monthly Summary → CSV"),
+    ("4", "Export Category Report → CSV"),
+    ("0", "← Back"),
+]
+
+SETTINGS_MENU = [
+    ("1", "Set / Change PIN"),
+    ("2", "Set Budget Limit for Category"),
+    ("3", "View Budget Limits & Warnings"),
+    ("4", "Add Recurring Entry"),
+    ("5", "View Recurring Entries"),
+    ("6", "Apply Today's Recurring Entries"),
+    ("7", "Backup Database"),
+    ("8", "Restore Database from Backup"),
+    ("9", "Delete a Transaction"),
+    ("0", "← Back"),
+]
+
+
+def _print_menu(items: list):
+    print()
+    for key, label in items:
+        marker = f"{CYAN}[{key}]{RESET}"
+        print(f"  {marker}  {label}")
+    print()
+
+
+def _choice(prompt_text: str = "  Your choice: ") -> str:
+    return input(info(prompt_text)).strip()
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# ACTIONS
+# ──────────────────────────────────────────────────────────────────────────────
+
+def add_entry(type_: str):
+    print_section(f"Add {type_}")
+    date   = prompt_date()
+    cat    = prompt_category(type_)
+    amount = prompt_amount()
+    desc   = input(info("  Description (optional): ")).strip()
+    tx_id  = db.add_transaction(date, type_, cat, amount, desc)
+
+    print(success(f"\n  ✔ {type_} #{tx_id} added successfully!"))
+    print(dim(f"    {date} | {cat} | ₹{amount:.2f}"))
+
+    # Budget warning check
+    warnings = db.check_budget_warnings()
+    for cat_w, spent, limit in warnings:
+        pct = spent / limit * 100
+        print(warn(f"\n  ⚠  Budget Alert: '{cat_w}' — ₹{spent:.0f} / ₹{limit:.0f} ({pct:.0f}% used)"))
+
+
+def view_all():
+    print_section("All Transactions")
+    rows = db.get_all_transactions()
+    if not rows:
+        print(warn("  No transactions found."))
+        return
+    table_rows = [(r["id"], r["date"], r["type"], r["category"],
+                   r["amount"], r["description"] or "—") for r in rows]
+    print_table(
+        ["ID", "Date", "Type", "Category", "Amount (₹)", "Description"],
+        table_rows,
+        [6, 14, 10, 16, 14, 28]
+    )
+    # Totals
+    total_in  = sum(r["amount"] for r in rows if r["type"] == "Income")
+    total_ex  = sum(r["amount"] for r in rows if r["type"] == "Expense")
+    print(f"\n  {success('Total Income  :')} ₹{total_in:,.2f}")
+    print(f"  {error('Total Expenses:')} ₹{total_ex:,.2f}")
+    net = total_in - total_ex
+    colour = GREEN if net >= 0 else RED
+    print(f"  {bold('Net Savings   :')} \033[{colour[2:-1]}m₹{net:,.2f}{RESET}")
+
+
+def search():
+    print_section("Search Transactions")
+    print(info("  Leave blank to skip a filter."))
+    date_q = input(info("  Date filter (YYYY, YYYY-MM, or YYYY-MM-DD): ")).strip()
+    cat_q  = input(info("  Category filter: ")).strip()
+    rows   = db.search_transactions(date_q or None, cat_q or None)
+    if not rows:
+        print(warn("  No matching transactions."))
+        return
+    table_rows = [(r["id"], r["date"], r["type"], r["category"],
+                   r["amount"], r["description"] or "—") for r in rows]
+    print_table(
+        ["ID", "Date", "Type", "Category", "Amount (₹)", "Description"],
+        table_rows,
+        [6, 14, 10, 16, 14, 28]
+    )
+    print(info(f"\n  {len(rows)} result(s) found."))
+
+
+def monthly_summary():
+    print_section("Monthly Summary")
+    rows = db.monthly_summary()
+    if not rows:
+        print(warn("  No data available."))
+        return
+    table_rows = []
+    for r in rows:
+        net = r["income"] - r["expense"]
+        net_str = f"₹{net:,.2f}" if net >= 0 else f"-₹{abs(net):,.2f}"
+        table_rows.append((r["ym"], f"₹{r['income']:,.2f}",
+                           f"₹{r['expense']:,.2f}", net_str))
+    print_table(
+        ["Month", "Income (₹)", "Expense (₹)", "Net Savings"],
+        table_rows,
+        [14, 18, 18, 16]
+    )
+
+
+def category_expense_report():
+    print_section("Category-wise Expense Report")
+    rows = db.category_expense_report()
+    if not rows:
+        print(warn("  No expense data."))
+        return
+    total = sum(r["total"] for r in rows)
+    table_rows = [(r["category"], f"₹{r['total']:,.2f}",
+                   f"{r['total']/total*100:.1f}%") for r in rows]
+    print_table(
+        ["Category", "Total (₹)", "Share (%)"],
+        table_rows,
+        [20, 18, 14]
+    )
+    print(info(f"\n  Grand Total: ₹{total:,.2f}"))
+
+
+# ── Export menu ────────────────────────────────────────────────────────────────
+
+def export_menu():
+    while True:
+        print_section("Export Reports")
+        _print_menu(EXPORT_MENU)
+        ch = _choice()
+        try:
+            if ch == "1":
+                path = reports.export_transactions_csv()
+                print(success(f"  ✔ Exported → {path}"))
+            elif ch == "2":
+                path = reports.export_transactions_excel()
+                print(success(f"  ✔ Exported → {path}"))
+            elif ch == "3":
+                path = reports.export_monthly_summary_csv()
+                print(success(f"  ✔ Exported → {path}"))
+            elif ch == "4":
+                path = reports.export_category_report_csv()
+                print(success(f"  ✔ Exported → {path}"))
+            elif ch == "0":
+                break
+            else:
+                print(error("  ✗ Invalid choice."))
+        except Exception as e:
+            print(error(f"  ✗ Export failed: {e}"))
+        input(dim("\n  Press Enter to continue…"))
+
+
+# ── Chart menu ────────────────────────────────────────────────────────────────
+
+def charts_menu():
+    print_section("Generate Charts")
+    print(info("  [1]  Pie chart — expense categories"))
+    print(info("  [2]  Bar chart — monthly income vs expenses"))
+    print(info("  [0]  Back"))
+    ch = _choice()
+    try:
+        if ch == "1":
+            path = charts.pie_expense_categories()
+            print(success(f"  ✔ Saved → {path}"))
+        elif ch == "2":
+            path = charts.bar_monthly_spending()
+            print(success(f"  ✔ Saved → {path}"))
+        elif ch == "0":
+            return
+        else:
+            print(error("  ✗ Invalid choice."))
+    except Exception as e:
+        print(error(f"  ✗ Chart error: {e}"))
+    input(dim("\n  Press Enter to continue…"))
+
+
+# ── Settings menu ─────────────────────────────────────────────────────────────
+
+def settings_menu():
+    while True:
+        print_section("Settings & Tools")
+        _print_menu(SETTINGS_MENU)
+        ch = _choice()
+
+        if ch == "1":
+            setup_pin()
+
+        elif ch == "2":
+            from utils import EXPENSE_CATEGORIES
+            print(info("  Categories: " + ", ".join(EXPENSE_CATEGORIES)))
+            cat = input(info("  Category: ")).strip()
+            raw = input(info("  Budget limit (₹): ")).strip()
+            try:
+                limit = float(raw)
+                if limit <= 0:
+                    raise ValueError
+                db.set_budget(cat, limit)
+                print(success(f"  ✔ Budget ₹{limit:.2f} set for '{cat}'."))
+            except ValueError:
+                print(error("  ✗ Invalid amount."))
+
+        elif ch == "3":
+            budgets = db.get_budgets()
+            warnings = db.check_budget_warnings()
+            warn_cats = {w[0].lower() for w in warnings}
+            print_section("Budgets (current month)")
+            if not budgets:
+                print(warn("  No budgets set."))
+            else:
+                for b in budgets:
+                    flag = " ⚠ " if b["category"].lower() in warn_cats else "   "
+                    print(f"  {flag} {b['category']:20s}  limit: ₹{b['limit_']:,.2f}")
+            if warnings:
+                print()
+                for cat_w, spent, limit in warnings:
+                    print(warn(f"  ⚠  {cat_w}: ₹{spent:.0f} / ₹{limit:.0f} spent"))
+
+        elif ch == "4":
+            print_section("Add Recurring Entry")
+            type_  = prompt_type()
+            cat    = prompt_category(type_)
+            amount = prompt_amount()
+            desc   = input(info("  Description: ")).strip()
+            while True:
+                day = input(info("  Day of month (1-28): ")).strip()
+                if day.isdigit() and 1 <= int(day) <= 28:
+                    day = int(day)
+                    break
+                print(error("  ✗ Enter a number between 1 and 28."))
+            db.add_recurring(type_, cat, amount, desc, day)
+            print(success(f"  ✔ Recurring entry added (day {day} of each month)."))
+
+        elif ch == "5":
+            rows = db.get_recurring()
+            if not rows:
+                print(warn("  No recurring entries."))
+            else:
+                for r in rows:
+                    print(f"  [{r['id']}] {r['type']:8s} | {r['category']:15s} | "
+                          f"₹{r['amount']:,.2f} | Day {r['day_of_month']} | {r['description']}")
+
+        elif ch == "6":
+            added = db.apply_recurring_for_today()
+            print(success(f"  ✔ {added} recurring entry(ies) applied for today."))
+
+        elif ch == "7":
+            path = db.backup_db()
+            print(success(f"  ✔ Database backed up to: {path}"))
+
+        elif ch == "8":
+            confirm = input(warn("  This will overwrite current data. Proceed? (yes/no): ")).strip()
+            if confirm.lower() == "yes":
+                db.restore_db()
+                print(success("  ✔ Database restored from backup."))
+            else:
+                print(dim("  Cancelled."))
+
+        elif ch == "9":
+            id_str = input(info("  Transaction ID to delete: ")).strip()
+            if id_str.isdigit():
+                confirm = input(warn(f"  Delete transaction #{id_str}? (yes/no): ")).strip()
+                if confirm.lower() == "yes":
+                    ok = db.delete_transaction(int(id_str))
+                    print(success("  ✔ Deleted.") if ok else error("  ✗ ID not found."))
+            else:
+                print(error("  ✗ Invalid ID."))
+
+        elif ch == "0":
+            break
+        else:
+            print(error("  ✗ Invalid choice."))
+
+        if ch != "0":
+            input(dim("\n  Press Enter to continue…"))
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# MAIN LOOP
+# ──────────────────────────────────────────────────────────────────────────────
+
+def main():
+    db.initialize_db()
+    os.makedirs("exports", exist_ok=True)
+
+    print_banner()
+
+    # PIN authentication
+    if pin_is_set():
+        if not verify_pin():
+            print(error("\n  Too many wrong attempts. Exiting."))
+            sys.exit(1)
+        print(success("  ✔ Access granted!\n"))
+
+    # Apply any due recurring entries silently
+    try:
+        added = db.apply_recurring_for_today()
+        if added:
+            print(info(f"  ℹ  {added} recurring entry(ies) auto-applied.\n"))
+    except Exception:
+        pass
+
+    while True:
+        print_section("Main Menu")
+        _print_menu(MAIN_MENU)
+        ch = _choice()
+
+        if ch == "1":
+            add_entry("Income")
+            input(dim("\n  Press Enter to continue…"))
+        elif ch == "2":
+            add_entry("Expense")
+            input(dim("\n  Press Enter to continue…"))
+        elif ch == "3":
+            view_all()
+            input(dim("\n  Press Enter to continue…"))
+        elif ch == "4":
+            search()
+            input(dim("\n  Press Enter to continue…"))
+        elif ch == "5":
+            monthly_summary()
+            input(dim("\n  Press Enter to continue…"))
+        elif ch == "6":
+            category_expense_report()
+            input(dim("\n  Press Enter to continue…"))
+        elif ch == "7":
+            export_menu()
+        elif ch == "8":
+            charts_menu()
+        elif ch == "9":
+            settings_menu()
+        elif ch == "0":
+            print(success("\n  Goodbye! Keep tracking 💰\n"))
+            sys.exit(0)
+        else:
+            print(error("  ✗ Invalid option. Try again."))
+
+
+if __name__ == "__main__":
+    main()
